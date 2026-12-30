@@ -19,11 +19,15 @@ The version to install depends on your version of Valtio:
 | v3     | `npm install valtio valtio-history`       |
 | v2     | `npm install valtio@2 valtio-history@1.1` |
 
-If you move from 1.1, these also change:
+If you move from 1.1, this also changes:
 
 - `shouldSaveHistory` takes no arguments, because Valtio v3 has no ops. It compares `value` with the one that was last saved or restored.
 - `state.history` is a new object after each change of the history, so read it from `state` each time.
 - `clone` takes the options of Valtio v3's `deepClone`.
+- Valtio v3 calls `subscribe` callbacks before the change is saved. To `remove` or `replace` the current node in one, see [Saving changes](#saving-changes).
+- An error thrown by a `subscribe` callback is also thrown from `undo`, `redo` and `goTo`, and from `remove` and `replace` of the current node, after they have finished.
+- An own setter of an object in `value` is gone after an undo, because Valtio v3 leaves setters out of snapshots, so assigning to it throws. Use a function or a class instead.
+- A state is no longer released on its own. See [Releasing the state](#releasing-the-state).
 
 ## Migrating from `valtio/utils`
 
@@ -78,7 +82,16 @@ state.value.lastName = 'Smith';
 // one undo reverts both
 ```
 
-They are saved after the current code finishes. `undo`, `redo` and `goTo` save them first if needed, but `remove` and `replace` don't. So to remove or replace the change that a `subscribe` callback was called for, call `state.saveHistory()` before you read `state.currentIndex`.
+They are saved after the current code finishes. `undo`, `redo`, `goTo` and unsubscribing save them earlier if needed, but `remove` and `replace` don't. So to remove or replace the change that a `subscribe` callback was called for, call `state.saveHistory()` before you read `state.currentIndex`:
+
+```ts
+subscribe(state, () => {
+  if (state.value.count > 5) {
+    state.saveHistory();
+    state.remove(state.currentIndex);
+  }
+});
+```
 
 ## Releasing the state
 

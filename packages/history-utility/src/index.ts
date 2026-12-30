@@ -172,11 +172,10 @@ export function proxyWithHistory<V>(
     clone: deepClone,
     /**
      * a function to go to a specific index in history.
-     * A change that is not saved yet is saved first.
+     * While subscribed, a change that is not saved yet is saved first.
      */
     goTo: (index: number) => {
-      saveUnsavedChange();
-      moveTo(proxyObject.history.nodes, index);
+      saveThenMove(() => moveTo(proxyObject.history.nodes, index));
     },
     /**
      * a getter to return true if undo is available
@@ -201,13 +200,14 @@ export function proxyWithHistory<V>(
     canUndo: () => proxyObject.history.index > 0,
     /**
      * a function to go back in history.
-     * A change that is not saved yet is saved first.
+     * While subscribed, a change that is not saved yet is saved first.
      */
     undo: () => {
-      saveUnsavedChange();
-      if (proxyObject.canUndo()) {
-        moveTo(proxyObject.history.nodes, proxyObject.history.index - 1);
-      }
+      saveThenMove(() => {
+        if (proxyObject.canUndo()) {
+          moveTo(proxyObject.history.nodes, proxyObject.history.index - 1);
+        }
+      });
     },
     /**
      * a function to return true if redo is available
@@ -219,27 +219,27 @@ export function proxyWithHistory<V>(
       proxyObject.history.index < proxyObject.history.nodes.length - 1,
     /**
      * a function to go forward in history.
-     * A change that is not saved yet is saved first.
+     * While subscribed, a change that is not saved yet is saved first.
      */
     redo: () => {
-      saveUnsavedChange();
-      if (proxyObject.canRedo()) {
-        moveTo(proxyObject.history.nodes, proxyObject.history.index + 1);
-      }
+      saveThenMove(() => {
+        if (proxyObject.canRedo()) {
+          moveTo(proxyObject.history.nodes, proxyObject.history.index + 1);
+        }
+      });
     },
     /**
      * a function to execute saving history when changes are made to `value`
      */
     saveHistory: () => {
-      const { nodes, index } = proxyObject.history;
-      const value = snapshot(proxyObject).value;
+      const { history } = proxyObject;
+      const { value } = snapshot(proxyObject);
+      const nodes = history.nodes.slice(0, history.index + 1);
+      nodes.push({ createdAt: new Date(), snapshot: value });
       proxyObject.history = ref<History<V>>({
         wip: value,
-        nodes: [
-          ...nodes.slice(0, index + 1),
-          { createdAt: new Date(), snapshot: value },
-        ],
-        index: index + 1,
+        nodes,
+        index: history.index + 1,
       });
     },
     /**
@@ -254,7 +254,8 @@ export function proxyWithHistory<V>(
      * a function to subscribe to changes made to `value`.
      * The changes made in the same tick are saved as one history node.
      *
-     * @returns a function to unsubscribe
+     * @returns a function to unsubscribe, which saves a change that is not
+     * saved yet
      */
     subscribe: () => {
       let scheduled = false;
@@ -276,8 +277,9 @@ export function proxyWithHistory<V>(
       });
       activeSaves.add(save);
       return () => {
-        activeSaves.delete(save);
+        if (!activeSaves.delete(save)) return;
         unsubscribe();
+        save();
       };
     },
 
@@ -348,7 +350,13 @@ export function proxyWithHistory<V>(
     },
   });
 
-  const saveUnsavedChange = () => activeSaves.forEach((save) => save());
+  // Batched, so that no subscriber can write between the save and the move
+  const saveThenMove = (move: () => void) => {
+    batch(() => {
+      activeSaves.forEach((save) => save());
+      move();
+    });
+  };
 
   // `history` is replaced, not mutated, so that its changes are tracked
   const moveTo = (nodes: HistoryNode<V>[], index: number) => {

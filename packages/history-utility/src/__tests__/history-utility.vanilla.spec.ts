@@ -198,6 +198,54 @@ describe('proxyWithHistory: vanilla', () => {
       expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1, 2]);
     });
 
+    it('should save a change made before a redo instead of redoing', async () => {
+      const state = proxyWithHistory({ count: 0 });
+      state.value.count = 1;
+      state.undo();
+
+      state.value.count = 2;
+      state.redo();
+      await Promise.resolve();
+
+      expect(state.value.count).toEqual(2);
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
+    });
+
+    it('should not lose a change that a callback makes during an undo', async () => {
+      const state = proxyWithHistory({ count: 0 });
+      const unsubscribe = subscribe(state, () => {
+        if (state.history.nodes.length > 1) {
+          unsubscribe();
+          state.value.count = 5;
+        }
+      });
+
+      state.value.count = 1;
+      state.undo();
+      await Promise.resolve();
+
+      expect(state.value.count).toEqual(5);
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 5]);
+    });
+
+    it('should remove a change that a callback rejects', async () => {
+      const state = proxyWithHistory({ count: 0 });
+      state.value.count = 1;
+      await Promise.resolve();
+
+      subscribe(state, () => {
+        if (state.value.count > 5) {
+          state.saveHistory();
+          state.remove(state.currentIndex);
+        }
+      });
+      state.value.count = 9;
+      await Promise.resolve();
+
+      expect(state.value.count).toEqual(1);
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1]);
+    });
+
     it.each(['state', 'state.value'])(
       'should undo only the change that a callback for %s rejects',
       async (target) => {
@@ -256,10 +304,10 @@ describe('proxyWithHistory: vanilla', () => {
 
       state.value.count = 3;
       unsubscribe();
-      await Promise.resolve();
       state.value.count = 4;
+      unsubscribe();
       await Promise.resolve();
-      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2, 3]);
     });
 
     it('should notify once with the new value and history', async () => {
