@@ -340,6 +340,20 @@ describe('proxyWithHistory: vanilla', () => {
       expect(state.history.nodes.map(mapNumbers)).toEqual([1, 2, 3]);
     });
 
+    it('should save a change once with two subscriptions', async () => {
+      const state = proxyWithHistory({ count: 0 });
+
+      state.value.count = 1;
+      const unsubscribe = state.subscribe();
+      await Promise.resolve();
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1]);
+
+      unsubscribe();
+      state.value.count = 2;
+      await Promise.resolve();
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1, 2]);
+    });
+
     it('should notify once with the new value and history', async () => {
       const state = proxyWithHistory({ count: 0 });
       state.value.count = 1;

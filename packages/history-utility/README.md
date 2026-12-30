@@ -27,6 +27,7 @@ If you move from 1.1, this also changes:
 - Valtio v3 calls `subscribe` callbacks before the change is saved. To `remove` or `replace` the current node in one, see [Saving changes](#saving-changes).
 - An error thrown by a `subscribe` callback is also thrown from `undo`, `redo` and `goTo`, and from `remove` and `replace` of the current node, after they have finished.
 - An own setter of an object in `value` is gone after an undo, because Valtio v3 leaves setters out of snapshots, so assigning to it throws. Use a function or a class instead.
+- A `proxyMap` or `proxySet` in `value` can't be changed after an undo: the methods that write throw. Valtio 2.3 has the same limit.
 - A state is no longer released on its own. See [Releasing the state](#releasing-the-state).
 
 ## Migrating from `valtio/utils`
@@ -82,9 +83,10 @@ state.value.lastName = 'Smith';
 // one undo reverts both
 ```
 
-They are saved after the current code finishes. `undo`, `redo`, `goTo` and unsubscribing save them earlier if needed, but `remove` and `replace` don't, and they drop an unsaved change when they are used on the current node. So to remove or replace the change that a `subscribe` callback was called for, save it before you read `state.currentIndex`:
+They are saved after the current code finishes. `undo`, `redo`, `goTo` and unsubscribing save them earlier if needed, but `remove` and `replace` don't, and they drop an unsaved change when they are used on the current node. So to remove or replace the change that a `subscribe` callback was called for, save it before you read `state.currentIndex`. `isUndoEnabled` and `isRedoEnabled` don't count an unsaved change either, so call `undo` there without checking them.
 
 ```ts
+// remove a change that is not valid
 subscribe(state, () => {
   if (state.value.count > 5) {
     if (state.shouldSaveHistory()) state.saveHistory();

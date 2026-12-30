@@ -271,15 +271,15 @@ export function proxyWithHistory<V>(
         // Not `queueMicrotask`, since fake timers in tests can replace it
         Promise.resolve().then(() => {
           scheduled = false;
-          saveUnseenChange();
+          if (subscriptionCount) saveUnseenChange();
         });
       });
       return () => {
         if (!active) return;
         active = false;
+        --subscriptionCount;
         unsubscribe();
         saveUnseenChange();
-        --subscriptionCount;
       };
     },
 
@@ -290,7 +290,7 @@ export function proxyWithHistory<V>(
      * more than one nodes and when a valid index is provided.
      * If the current index is removed,
      * An index greater than the current index will be preferred as the next
-     * value.
+     * value, and a change that is not saved yet is dropped.
      *
      * @param index - index of the node to remove
      * @returns removedNode
@@ -322,7 +322,8 @@ export function proxyWithHistory<V>(
      * changes will not be affected, only the value to be replaced.
      * If a base value is needed to operate on,
      * the `getNode` utility can be used to retrieve
-     * a cloned historyNode.
+     * a cloned historyNode. If the current index is replaced, a change that
+     * is not saved yet is dropped.
      *
      * <br> <br>
      * Notes: <br>
@@ -353,7 +354,7 @@ export function proxyWithHistory<V>(
   const saveUnseenChange = () => {
     const { value } = snapshot(proxyObject);
 
-    if (!subscriptionCount || Object.is(value, seenValue)) return;
+    if (Object.is(value, seenValue)) return;
 
     seenValue = value;
     if (proxyObject.shouldSaveHistory()) proxyObject.saveHistory();
@@ -362,7 +363,7 @@ export function proxyWithHistory<V>(
   // Batched, so that no subscriber can write between the save and the move
   const saveThenMove = (move: () => void) => {
     batch(() => {
-      saveUnseenChange();
+      if (subscriptionCount) saveUnseenChange();
       move();
     });
   };
