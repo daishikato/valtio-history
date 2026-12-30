@@ -1,5 +1,5 @@
-import { snapshot } from 'valtio/vanilla';
-import { describe, expect, it } from 'vitest';
+import { snapshot, subscribe } from 'valtio/vanilla';
+import { describe, expect, it, vi } from 'vitest';
 
 import { HistoryNode, proxyWithHistory } from '../';
 
@@ -39,6 +39,18 @@ describe('proxyWithHistory: vanilla', () => {
       expect(stateSnapshot.history.nodes.length).toEqual(2);
       expect(stateSnapshot.isUndoEnabled).toEqual(true);
       expect(stateSnapshot.isRedoEnabled).toEqual(false);
+    });
+
+    it('should not change an earlier snapshot when history changes', async () => {
+      const state = proxyWithHistory({ count: 0 });
+      const stateSnapshot = snapshot(state);
+
+      state.value.count += 1;
+      await Promise.resolve();
+
+      expect(stateSnapshot.history.nodes.length).toEqual(1);
+      expect(stateSnapshot.currentIndex).toEqual(0);
+      expect(stateSnapshot.isUndoEnabled).toEqual(false);
     });
 
     it('should provide basic sequential undo functionality', async () => {
@@ -131,7 +143,112 @@ describe('proxyWithHistory: vanilla', () => {
     });
   });
 
+  describe('saving', () => {
+    it('should save the changes made in the same tick as one node', async () => {
+      const state = proxyWithHistory({ a: 0, b: 0 });
+
+      state.value.a = 1;
+      state.value.b = 1;
+      await Promise.resolve();
+
+      expect(state.history.nodes.map((node) => node.snapshot)).toEqual([
+        { a: 0, b: 0 },
+        { a: 1, b: 1 },
+      ]);
+    });
+
+    it('should save an array method as one node', async () => {
+      const state = proxyWithHistory([1, 2, 3, 4]);
+
+      state.value.splice(0, 2);
+      await Promise.resolve();
+
+      expect(state.history.nodes.map((node) => node.snapshot)).toEqual([
+        [1, 2, 3, 4],
+        [3, 4],
+      ]);
+    });
+
+    it('should save a change made in the same tick as an undo', async () => {
+      const state = proxyWithHistory({ count: 0 });
+
+      state.value.count = 1;
+      await Promise.resolve();
+      state.undo();
+      state.value.count = 2;
+      await Promise.resolve();
+
+      expect(state.history.index).toEqual(1);
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
+    });
+
+    it('should not save a change again after saveHistory', async () => {
+      const state = proxyWithHistory({ count: 0 });
+
+      state.value.count = 1;
+      expect(state.shouldSaveHistory()).toEqual(true);
+      state.saveHistory();
+      expect(state.shouldSaveHistory()).toEqual(false);
+      await Promise.resolve();
+
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1]);
+    });
+
+    it('should save only while subscribed', async () => {
+      const state = proxyWithHistory({ count: 0 }, { skipSubscribe: true });
+
+      state.value.count = 1;
+      await Promise.resolve();
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0]);
+
+      const unsubscribe = state.subscribe();
+      state.value.count = 2;
+      await Promise.resolve();
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
+
+      state.value.count = 3;
+      unsubscribe();
+      await Promise.resolve();
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
+    });
+
+    it('should notify once with the new value and history', async () => {
+      const state = proxyWithHistory({ count: 0 });
+      state.value.count = 1;
+      await Promise.resolve();
+
+      const callback = vi.fn();
+      const unsubscribe = subscribe(state, () =>
+        callback(state.value.count, state.currentIndex)
+      );
+      state.undo();
+      state.redo();
+      state.goTo(0);
+      state.replace(0, { count: 5 });
+      state.remove(0);
+      unsubscribe();
+
+      expect(callback.mock.calls).toEqual([
+        [0, 0],
+        [1, 1],
+        [0, 0],
+        [5, 0],
+        [1, 0],
+      ]);
+    });
+  });
+
   describe('edge cases', () => {
+    it('should go back to a null value', async () => {
+      const state = proxyWithHistory<{ count: number } | null>(null);
+
+      state.value = { count: 1 };
+      await Promise.resolve();
+      state.undo();
+
+      expect(state.value).toEqual(null);
+    });
+
     it('should update history when property is deleted', async () => {
       const state = proxyWithHistory<
         Partial<{ prop0: number; prop1: number; prop2: number; prop3: number }>

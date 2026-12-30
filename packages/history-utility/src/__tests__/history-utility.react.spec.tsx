@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { useSnapshot } from 'valtio';
-import { describe, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import { proxyWithHistory } from '../';
 
@@ -167,6 +167,58 @@ describe('proxyWithHistory: react', () => {
 
       fireEvent.click(screen.getByText('undo'));
       await screen.findByText('count: 0');
+    });
+
+    it('should update a component that reads only the history', async () => {
+      const state = proxyWithHistory({ count: 0 });
+
+      const Info = () => {
+        const snap = useSnapshot(state);
+        return (
+          <>
+            <div>
+              change {snap.currentIndex + 1} / {snap.historyNodeCount}
+            </div>
+            <div>nodes: {snap.history.nodes.length}</div>
+            <button onClick={() => ++state.value.count}>inc</button>
+            <button onClick={snap.undo} disabled={!snap.isUndoEnabled}>
+              undo
+            </button>
+            <button onClick={snap.redo} disabled={!snap.isRedoEnabled}>
+              redo
+            </button>
+            <button onClick={() => state.remove(0)}>remove first</button>
+          </>
+        );
+      };
+
+      render(
+        <StrictMode>
+          <Info />
+        </StrictMode>
+      );
+
+      const isDisabled = (name: string) =>
+        screen.getByText<HTMLButtonElement>(name).disabled;
+
+      await screen.findByText('change 1 / 1');
+      expect([isDisabled('undo'), isDisabled('redo')]).toEqual([true, true]);
+
+      fireEvent.click(screen.getByText('inc'));
+      await screen.findByText('change 2 / 2');
+      await screen.findByText('nodes: 2');
+      expect([isDisabled('undo'), isDisabled('redo')]).toEqual([false, true]);
+
+      fireEvent.click(screen.getByText('undo'));
+      await screen.findByText('change 1 / 2');
+      expect([isDisabled('undo'), isDisabled('redo')]).toEqual([true, false]);
+
+      fireEvent.click(screen.getByText('redo'));
+      await screen.findByText('change 2 / 2');
+
+      fireEvent.click(screen.getByText('remove first'));
+      await screen.findByText('change 1 / 1');
+      await screen.findByText('nodes: 1');
     });
 
     /**
