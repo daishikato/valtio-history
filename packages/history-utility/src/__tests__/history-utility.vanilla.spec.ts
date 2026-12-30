@@ -47,8 +47,14 @@ describe('proxyWithHistory: vanilla', () => {
 
       state.value.count += 1;
       await Promise.resolve();
+      const secondSnapshot = snapshot(state);
+      state.replace(0, { count: 5 });
+      const thirdSnapshot = snapshot(state);
+      state.remove(0);
 
-      expect(stateSnapshot.history.nodes.length).toEqual(1);
+      expect(secondSnapshot.history.nodes.map(mapNumbers)).toEqual([0, 1]);
+      expect(thirdSnapshot.history.nodes.map(mapNumbers)).toEqual([5, 1]);
+      expect(stateSnapshot.history.nodes.map(mapNumbers)).toEqual([0]);
       expect(stateSnapshot.currentIndex).toEqual(0);
       expect(stateSnapshot.isUndoEnabled).toEqual(false);
     });
@@ -198,6 +204,25 @@ describe('proxyWithHistory: vanilla', () => {
       expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1, 2]);
     });
 
+    it('should save a primitive value that was restored in the same tick', async () => {
+      const state = proxyWithHistory(0);
+
+      state.value = 1;
+      state.undo();
+      state.value = 1;
+      await Promise.resolve();
+      expect(state.currentIndex).toEqual(1);
+
+      state.replace(1, 0);
+      state.value = 1;
+      state.saveHistory();
+      state.value = 0;
+      await Promise.resolve();
+      expect(state.history.nodes.map((node) => node.snapshot)).toEqual([
+        0, 0, 1, 0,
+      ]);
+    });
+
     it('should save a change made before a redo instead of redoing', async () => {
       const state = proxyWithHistory({ count: 0 });
       state.value.count = 1;
@@ -235,7 +260,7 @@ describe('proxyWithHistory: vanilla', () => {
 
       subscribe(state, () => {
         if (state.value.count > 5) {
-          state.saveHistory();
+          if (state.shouldSaveHistory()) state.saveHistory();
           state.remove(state.currentIndex);
         }
       });
@@ -308,6 +333,11 @@ describe('proxyWithHistory: vanilla', () => {
       unsubscribe();
       await Promise.resolve();
       expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2, 3]);
+
+      state.subscribe();
+      state.replace(0, { count: 1 });
+      await Promise.resolve();
+      expect(state.history.nodes.map(mapNumbers)).toEqual([1, 2, 3]);
     });
 
     it('should notify once with the new value and history', async () => {

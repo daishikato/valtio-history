@@ -101,7 +101,9 @@ export function proxyWithHistory<V>(
   options?: HistoryOptions | boolean
 ) {
   const utilOptions = normalizeOptions(options);
-  const activeSaves = new Set<() => void>();
+  // The last `value` that was saved, restored or skipped
+  let seenValue: unknown;
+  let subscriptionCount = 0;
   const proxyObject = proxy({
     /**
      * any value to be tracked (does not have to be an object)
@@ -236,6 +238,7 @@ export function proxyWithHistory<V>(
       const { value } = snapshot(proxyObject);
       const nodes = history.nodes.slice(0, history.index + 1);
       nodes.push({ createdAt: new Date(), snapshot: value });
+      seenValue = value;
       proxyObject.history = ref<History<V>>({
         wip: value,
         nodes,
@@ -258,28 +261,25 @@ export function proxyWithHistory<V>(
      * saved yet
      */
     subscribe: () => {
+      if (!subscriptionCount) seenValue = snapshot(proxyObject).value;
+      ++subscriptionCount;
+      let active = true;
       let scheduled = false;
-      let seenValue = snapshot(proxyObject).value;
-      const save = () => {
-        const { value } = snapshot(proxyObject);
-        if (Object.is(value, seenValue)) return;
-        seenValue = value;
-        if (proxyObject.shouldSaveHistory()) proxyObject.saveHistory();
-      };
       const unsubscribe = subscribe(proxyObject, () => {
         if (scheduled) return;
         scheduled = true;
         // Not `queueMicrotask`, since fake timers in tests can replace it
         Promise.resolve().then(() => {
           scheduled = false;
-          if (activeSaves.has(save)) save();
+          saveUnseenChange();
         });
       });
-      activeSaves.add(save);
       return () => {
-        if (!activeSaves.delete(save)) return;
+        if (!active) return;
+        active = false;
         unsubscribe();
-        save();
+        saveUnseenChange();
+        --subscriptionCount;
       };
     },
 
@@ -350,10 +350,19 @@ export function proxyWithHistory<V>(
     },
   });
 
+  const saveUnseenChange = () => {
+    const { value } = snapshot(proxyObject);
+
+    if (!subscriptionCount || Object.is(value, seenValue)) return;
+
+    seenValue = value;
+    if (proxyObject.shouldSaveHistory()) proxyObject.saveHistory();
+  };
+
   // Batched, so that no subscriber can write between the save and the move
   const saveThenMove = (move: () => void) => {
     batch(() => {
-      activeSaves.forEach((save) => save());
+      saveUnseenChange();
       move();
     });
   };
@@ -366,11 +375,9 @@ export function proxyWithHistory<V>(
 
     batch(() => {
       proxyObject.value = proxyObject.clone(node.snapshot) as V;
-      proxyObject.history = ref<History<V>>({
-        wip: snapshot(proxyObject).value,
-        nodes,
-        index,
-      });
+      const { value } = snapshot(proxyObject);
+      seenValue = value;
+      proxyObject.history = ref<History<V>>({ wip: value, nodes, index });
     });
   };
 
