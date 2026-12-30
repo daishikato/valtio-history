@@ -1,16 +1,6 @@
 import type { Snapshot } from 'valtio/vanilla';
-import * as valtioVanilla from 'valtio/vanilla';
+import { batch, proxy, ref, snapshot, subscribe } from 'valtio/vanilla';
 import { deepClone } from 'valtio/vanilla/utils';
-
-const { proxy, ref, snapshot, subscribe, unstable_enableOp } =
-  valtioVanilla as typeof valtioVanilla & {
-    unstable_enableOp?: (enabled: boolean) => void;
-  };
-
-// Enable ops in subscribe callback - required for valtio-history to receive change operations
-// This is a global opt-in as of valtio v2.3.0 (see https://github.com/pmndrs/valtio/pull/1189)
-// We check for existence to maintain backwards compatibility with older valtio versions
-unstable_enableOp?.(true);
 
 export type HistoryNode<T> = {
   /**
@@ -29,11 +19,11 @@ export type HistoryNode<T> = {
 };
 
 const EMPTY_WIP = Symbol('valtio-history-wip-empty');
-const HISTORY_VERSION = Symbol('valtio-history-version');
 
 export type History<T> = {
   /**
-   * field for holding sandbox changes; used to avoid infinite loops
+   * the snapshot of `value` when it was last saved or restored; used to detect
+   * changes that are not in the history yet
    */
   wip: Snapshot<T> | typeof EMPTY_WIP;
   /**
@@ -45,8 +35,6 @@ export type History<T> = {
    */
   index: number;
 };
-
-type SubscribeOps = Parameters<Parameters<typeof subscribe>[1]>[0];
 
 export type HistoryOptions = {
   /**
@@ -88,11 +76,15 @@ const normalizeOptions = (
  * - history: an object holding the history of snapshots and other metadata<br>
  *   - history.index: the history index of the current snapshot<br>
  *   - history.nodes: the nodes of the history for each change<br>
- *   - history.wip: field for holding sandbox changes; used to avoid infinite loops<br>
+ *   - history.wip: the snapshot of `value` when it was last saved or restored<br>
  *
  * <br>
  * Notes: <br>
  * - Suspense/promise is not supported. <br>
+ * - The changes made in the same tick are saved as one history node. <br>
+ * - The state stays in memory until its history is unsubscribed. To release it,
+ *   use the `skipSubscribe` option, and call the function that `subscribe()`
+ *   returns when the state is no longer needed. <br>
  *
  * @param initialValue - any value to be tracked
  * @param options - use to configure the proxyWithHistory utility.
@@ -109,6 +101,9 @@ export function proxyWithHistory<V>(
   options?: HistoryOptions | boolean
 ) {
   const utilOptions = normalizeOptions(options);
+  // The last `value` that was saved, restored or skipped
+  let seenValue: unknown;
+  let subscriptionCount = 0;
   const proxyObject = proxy({
     /**
      * any value to be tracked (does not have to be an object)
@@ -118,10 +113,10 @@ export function proxyWithHistory<V>(
      * an object holding the history of snapshots and other metadata <br>
      *   - history.index: the history index to the current snapshot <br>
      *   - history.nodes: the nodes of the history for each change <br>
-     *   - history.wip: field for holding sandbox changes; used to avoid infinite loops<br>
+     *   - history.wip: the snapshot of `value` when it was last saved or restored<br>
      */
     history: ref<History<V>>({
-      wip: EMPTY_WIP, // to avoid infinite loop
+      wip: EMPTY_WIP,
       nodes: [],
       index: -1,
     }),
@@ -170,7 +165,7 @@ export function proxyWithHistory<V>(
     getNode: (index: number): HistoryNode<V> | undefined => {
       const node = proxyObject.history.nodes[index];
       return node
-        ? { ...node, snapshot: proxyObject.clone(node.snapshot) }
+        ? { ...node, snapshot: proxyObject.clone(node.snapshot) as Snapshot<V> }
         : undefined;
     },
     /**
@@ -178,17 +173,11 @@ export function proxyWithHistory<V>(
      */
     clone: deepClone,
     /**
-     * a function to go to a specific index in history
+     * a function to go to a specific index in history.
+     * While subscribed, a change that is not saved yet is saved first.
      */
     goTo: (index: number) => {
-      const node = proxyObject.history.nodes[index];
-
-      if (!node) return;
-
-      proxyObject.history.wip = proxyObject.clone(node.snapshot);
-      proxyObject.value = proxyObject.history.wip as V;
-      proxyObject.history.index = index;
-      bumpHistoryVersion();
+      saveThenMove(() => moveTo(proxyObject.history.nodes, index));
     },
     /**
      * a getter to return true if undo is available
@@ -212,17 +201,15 @@ export function proxyWithHistory<V>(
      */
     canUndo: () => proxyObject.history.index > 0,
     /**
-     * a function to go back in history
+     * a function to go back in history.
+     * While subscribed, a change that is not saved yet is saved first.
      */
     undo: () => {
-      if (proxyObject.canUndo()) {
-        proxyObject.history.wip =
-          proxyObject.clone(
-            proxyObject.history.nodes[--proxyObject.history.index]?.snapshot
-          ) ?? EMPTY_WIP;
-        proxyObject.value = proxyObject.history.wip as V;
-        bumpHistoryVersion();
-      }
+      saveThenMove(() => {
+        if (proxyObject.canUndo()) {
+          moveTo(proxyObject.history.nodes, proxyObject.history.index - 1);
+        }
+      });
     },
     /**
      * a function to return true if redo is available
@@ -233,54 +220,68 @@ export function proxyWithHistory<V>(
     canRedo: () =>
       proxyObject.history.index < proxyObject.history.nodes.length - 1,
     /**
-     * a function to go forward in history
+     * a function to go forward in history.
+     * While subscribed, a change that is not saved yet is saved first.
      */
     redo: () => {
-      if (proxyObject.canRedo()) {
-        proxyObject.history.wip =
-          proxyObject.clone(
-            proxyObject.history.nodes[++proxyObject.history.index]?.snapshot
-          ) ?? EMPTY_WIP;
-        proxyObject.value = proxyObject.history.wip as V;
-        bumpHistoryVersion();
-      }
+      saveThenMove(() => {
+        if (proxyObject.canRedo()) {
+          moveTo(proxyObject.history.nodes, proxyObject.history.index + 1);
+        }
+      });
     },
     /**
      * a function to execute saving history when changes are made to `value`
      */
     saveHistory: () => {
-      proxyObject.history.nodes.splice(proxyObject.history.index + 1);
-      proxyObject.history.nodes.push({
-        createdAt: new Date(),
-        snapshot: snapshot(proxyObject).value,
+      const { history } = proxyObject;
+      const { value } = snapshot(proxyObject);
+      const nodes = history.nodes.slice(0, history.index + 1);
+      nodes.push({ createdAt: new Date(), snapshot: value });
+      seenValue = value;
+      proxyObject.history = ref<History<V>>({
+        wip: value,
+        nodes,
+        index: history.index + 1,
       });
-      ++proxyObject.history.index;
-      bumpHistoryVersion();
     },
     /**
-     * a function that returns true when the history should be updated
+     * a function that returns true when the history should be updated,
+     * which is when `value` has changed since it was last saved or restored
      *
-     * @param ops - subscribeOps from subscribe callback
      * @returns boolean
      */
-    shouldSaveHistory: (ops: SubscribeOps) => {
-      const valueOps = ops.filter((op) => op[1][0] !== HISTORY_VERSION);
-      return (
-        valueOps.length > 0 &&
-        valueOps.every(
-          (op) =>
-            op[1][0] === 'value' &&
-            (op[0] !== 'set' || op[2] !== proxyObject.history.wip)
-        )
-      );
-    },
+    shouldSaveHistory: (): boolean =>
+      !Object.is(snapshot(proxyObject).value, proxyObject.history.wip),
     /**
-     * a function to subscribe to changes made to `value`
+     * a function to subscribe to changes made to `value`.
+     * The changes made in the same tick are saved as one history node.
+     *
+     * @returns a function to unsubscribe, which saves a change that is not
+     * saved yet
      */
-    subscribe: () =>
-      subscribe(proxyObject, (ops) => {
-        if (proxyObject.shouldSaveHistory(ops)) proxyObject.saveHistory();
-      }),
+    subscribe: () => {
+      if (!subscriptionCount) seenValue = snapshot(proxyObject).value;
+      ++subscriptionCount;
+      let active = true;
+      let scheduled = false;
+      const unsubscribe = subscribe(proxyObject, () => {
+        if (scheduled) return;
+        scheduled = true;
+        // Not `queueMicrotask`, since fake timers in tests can replace it
+        Promise.resolve().then(() => {
+          scheduled = false;
+          if (subscriptionCount) saveUnseenChange();
+        });
+      });
+      return () => {
+        if (!active) return;
+        active = false;
+        --subscriptionCount;
+        unsubscribe();
+        saveUnseenChange();
+      };
+    },
 
     // history rewrite utilities
 
@@ -289,37 +290,30 @@ export function proxyWithHistory<V>(
      * more than one nodes and when a valid index is provided.
      * If the current index is removed,
      * An index greater than the current index will be preferred as the next
-     * value.
+     * value, and a change that is not saved yet is dropped.
      *
      * @param index - index of the node to remove
      * @returns removedNode
      */
-    remove: (index: number) => {
-      const node = proxyObject.history.nodes[index];
-      const isCurrentIndex = proxyObject.history.index === index;
-      const lastIndex = proxyObject.history.nodes.length - 1;
-      const isLastIndex = lastIndex === index;
+    remove: (index: number): HistoryNode<V> | undefined => {
+      const { history } = proxyObject;
+      const node = history.nodes[index];
 
-      if (!node || proxyObject.history.nodes.length < 2) return;
+      if (!node || history.nodes.length < 2) return;
 
-      if (isCurrentIndex) {
-        const resolvedIndex = isLastIndex ? index - 1 : index + 1;
-        const resolvedNode = proxyObject.history.nodes[resolvedIndex];
+      const nodes = [...history.nodes];
+      nodes.splice(index, 1);
 
-        proxyObject.history.wip =
-          proxyObject.clone(resolvedNode?.snapshot) ?? EMPTY_WIP;
-        proxyObject.value = proxyObject.history.wip as V;
-
-        if (isLastIndex) proxyObject.history.index--;
+      if (history.index === index) {
+        moveTo(nodes, Math.min(index, nodes.length - 1));
+      } else {
+        proxyObject.history = ref<History<V>>({
+          ...history,
+          nodes,
+          index: history.index > index ? history.index - 1 : history.index,
+        });
       }
 
-      proxyObject.history.nodes.splice(index, 1);
-
-      if (!isCurrentIndex && proxyObject.history.index > index) {
-        proxyObject.history.index--;
-      }
-
-      bumpHistoryVersion();
       return node;
     },
 
@@ -328,7 +322,8 @@ export function proxyWithHistory<V>(
      * changes will not be affected, only the value to be replaced.
      * If a base value is needed to operate on,
      * the `getNode` utility can be used to retrieve
-     * a cloned historyNode.
+     * a cloned historyNode. If the current index is replaced, a change that
+     * is not saved yet is dropped.
      *
      * <br> <br>
      * Notes: <br>
@@ -340,32 +335,51 @@ export function proxyWithHistory<V>(
      * @param value - the updated snapshot to be stored at the index
      */
     replace: (index: number, value: Snapshot<V>) => {
-      const node = proxyObject.history.nodes[index];
-      const isCurrentIndex = proxyObject.history.index === index;
+      const { history } = proxyObject;
+      const node = history.nodes[index];
 
       if (!node) return;
 
-      proxyObject.history.nodes[index] = {
-        ...node,
-        snapshot: value,
-        updatedAt: new Date(),
-      };
+      const nodes = [...history.nodes];
+      nodes[index] = { ...node, snapshot: value, updatedAt: new Date() };
 
-      if (isCurrentIndex) {
-        proxyObject.history.wip = proxyObject.clone(value);
-        proxyObject.value = proxyObject.history.wip as V;
+      if (history.index === index) {
+        moveTo(nodes, index);
+      } else {
+        proxyObject.history = ref<History<V>>({ ...history, nodes });
       }
-
-      bumpHistoryVersion();
     },
   });
 
-  const internalProxyObject = proxyObject as typeof proxyObject & {
-    [HISTORY_VERSION]: number;
+  const saveUnseenChange = () => {
+    const { value } = snapshot(proxyObject);
+
+    if (Object.is(value, seenValue)) return;
+
+    seenValue = value;
+    if (proxyObject.shouldSaveHistory()) proxyObject.saveHistory();
   };
-  internalProxyObject[HISTORY_VERSION] = 0;
-  const bumpHistoryVersion = () => {
-    internalProxyObject[HISTORY_VERSION] += 1;
+
+  // Batched, so that no subscriber can write between the save and the move
+  const saveThenMove = (move: () => void) => {
+    batch(() => {
+      if (subscriptionCount) saveUnseenChange();
+      move();
+    });
+  };
+
+  // `history` is replaced, not mutated, so that its changes are tracked
+  const moveTo = (nodes: HistoryNode<V>[], index: number) => {
+    const node = nodes[index];
+
+    if (!node) return;
+
+    batch(() => {
+      proxyObject.value = proxyObject.clone(node.snapshot) as V;
+      const { value } = snapshot(proxyObject);
+      seenValue = value;
+      proxyObject.history = ref<History<V>>({ wip: value, nodes, index });
+    });
   };
 
   proxyObject.saveHistory();
