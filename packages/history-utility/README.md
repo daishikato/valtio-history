@@ -19,6 +19,12 @@ The version to install depends on your version of Valtio:
 | v3     | `npm install valtio valtio-history`       |
 | v2     | `npm install valtio@2 valtio-history@1.1` |
 
+If you move from 1.1, these also change:
+
+- `shouldSaveHistory` takes no arguments, because Valtio v3 has no ops. It compares `value` with the one that was last saved or restored.
+- `state.history` is a new object after each change of the history, so read it from `state` each time.
+- `clone` takes the options of Valtio v3's `deepClone`.
+
 ## Migrating from `valtio/utils`
 
 ```tsx
@@ -32,7 +38,6 @@ const state = proxyWithHistory({ count: 0 });
 console.log(state.value); // ---> { count: 0 }
 state.value.count += 1;
 console.log(state.value); // ---> { count: 1 }
-await Promise.resolve(); // changes are saved in a microtask
 state.undo();
 console.log(state.value); // ---> { count: 0 }
 state.redo();
@@ -72,6 +77,8 @@ state.value.firstName = 'Ann';
 state.value.lastName = 'Smith';
 // one undo reverts both
 ```
+
+They are saved after the current code finishes. `undo`, `redo` and `goTo` save them first if needed, but `remove` and `replace` don't. So to remove or replace the change that a `subscribe` callback was called for, call `state.saveHistory()` before you read `state.currentIndex`.
 
 ## Releasing the state
 

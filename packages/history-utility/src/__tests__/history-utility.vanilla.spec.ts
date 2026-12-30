@@ -182,6 +182,54 @@ describe('proxyWithHistory: vanilla', () => {
       expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
     });
 
+    it('should undo a change made in the same tick', async () => {
+      const state = proxyWithHistory({ count: 0 });
+
+      state.value.count = 1;
+      state.undo();
+      expect(state.value.count).toEqual(0);
+      state.redo();
+      expect(state.value.count).toEqual(1);
+
+      state.value.count = 2;
+      state.goTo(0);
+      await Promise.resolve();
+      expect(state.history.index).toEqual(0);
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1, 2]);
+    });
+
+    it.each(['state', 'state.value'])(
+      'should undo only the change that a callback for %s rejects',
+      async (target) => {
+        const state = proxyWithHistory({ count: 0 });
+        state.value.count = 1;
+        await Promise.resolve();
+
+        subscribe(target === 'state' ? state : state.value, () => {
+          if (state.value.count > 5) state.undo();
+        });
+        state.value.count = 9;
+        await Promise.resolve();
+
+        expect(state.value.count).toEqual(1);
+        expect(state.history.index).toEqual(1);
+        expect(state.history.nodes.map(mapNumbers)).toEqual([0, 1, 9]);
+      }
+    );
+
+    it('should not save a skipped change when something else changes', async () => {
+      const state = proxyWithHistory({ count: 0 });
+      const { shouldSaveHistory } = state;
+
+      state.shouldSaveHistory = () => false;
+      state.value.count = 1;
+      await Promise.resolve();
+      state.shouldSaveHistory = shouldSaveHistory;
+      await Promise.resolve();
+
+      expect(state.history.nodes.map(mapNumbers)).toEqual([0]);
+    });
+
     it('should not save a change again after saveHistory', async () => {
       const state = proxyWithHistory({ count: 0 });
 
@@ -209,6 +257,8 @@ describe('proxyWithHistory: vanilla', () => {
       state.value.count = 3;
       unsubscribe();
       await Promise.resolve();
+      state.value.count = 4;
+      await Promise.resolve();
       expect(state.history.nodes.map(mapNumbers)).toEqual([0, 2]);
     });
 
@@ -225,6 +275,7 @@ describe('proxyWithHistory: vanilla', () => {
       state.redo();
       state.goTo(0);
       state.replace(0, { count: 5 });
+      state.replace(1, { count: 6 });
       state.remove(0);
       unsubscribe();
 
@@ -233,7 +284,8 @@ describe('proxyWithHistory: vanilla', () => {
         [1, 1],
         [0, 0],
         [5, 0],
-        [1, 0],
+        [5, 0],
+        [6, 0],
       ]);
     });
   });
